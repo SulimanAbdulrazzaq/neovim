@@ -1,0 +1,79 @@
+name: s17-verify
+on: push
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CC: gcc
+      BUILD_DIR: ${{ github.workspace }}/build
+      LOG_DIR: ${{ github.workspace }}/build/log
+      NVIM_LOG_FILE: ${{ github.workspace }}/build/nvim.log
+      TEST_TIMEOUT: 900
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Tree under test
+        run: git log -3 --format='%H %T %s'
+      - name: Install dependencies
+        run: ./.github/scripts/install_deps.sh --test
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with: {use-cache: false}
+      - name: Create log dir
+        run: mkdir -p "$LOG_DIR"
+      - name: Build third-party deps
+        run: |
+          cmake -S cmake.deps --preset ci -D CMAKE_BUILD_TYPE=Debug
+          cmake --build .deps
+      - name: Build
+        run: |
+          cmake --preset ci -D CMAKE_BUILD_TYPE=Debug
+          cmake --build build
+      - name: Demonstration (state() flag l)
+        continue-on-error: true
+        run: |
+          cat > /tmp/demo.vim <<'VIM'
+          function! Get() abort
+            let g:locked = state('l')
+            let g:full = state()
+            return ''
+          endfunction
+          nnoremap <expr> ;l Get()
+          call feedkeys(";l", 'xt')
+          let s:out = ['outside:             state("l") = [' .. state('l') .. ']']
+          call add(s:out, 'inside expr mapping: state("l") = [' .. g:locked .. ']  state() = [' .. g:full .. ']')
+          call writefile(s:out, '/dev/stdout')
+          VIM
+          build/bin/nvim --clean --headless -S /tmp/demo.vim +qa!
+      - name: Functional tests, new spec
+        run: |
+          TEST_FILE=test/functional/vimscript/state_spec.lua cmake --build build --target functionaltest
+      - name: Functional tests, whole vimscript dir and with_spec
+        run: |
+          set +e
+          TEST_FILE=test/functional/vimscript cmake --build build --target functionaltest 2>&1 | tail -40
+          rc1=${PIPESTATUS[0]}
+          TEST_FILE=test/functional/lua/with_spec.lua cmake --build build --target functionaltest 2>&1 | tail -15
+          rc2=${PIPESTATUS[0]}
+          echo "vimscript dir rc=$rc1, with_spec rc=$rc2"
+          [ "$rc1" = 0 ] && [ "$rc2" = 0 ]
+      - name: Docs regenerated from eval.lua match the committed runtime/doc
+        continue-on-error: true
+        run: |
+          cmake --build build --target doc
+          git status --short
+          git diff --stat -- runtime/doc | cat
+          git diff --exit-code -- runtime/doc
+          cmake --build build --target lintdoc
+      - name: stylua
+        continue-on-error: true
+        run: |
+          wget -q https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-x86_64.zip
+          unzip -q stylua-linux-x86_64.zip
+          ./stylua --version
+          ./stylua --check test/functional/vimscript/state_spec.lua && echo "stylua: ok"
